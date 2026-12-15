@@ -161,6 +161,8 @@ describe('SDK persisted session resume', () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       await expect(server.resume({ sessionId: 'saved-child' })).rejects.toThrow('resume its root session instead')
     }
+    await expect(server.prompt({ sessionId: 'saved-child', contentBlocks: [{ type: 'text', text: 'must not run' }] }))
+      .rejects.toThrow('resume its root session instead')
     expect(resume).not.toHaveBeenCalled()
     expect(ctx.agents.get(brandString<SessionId>('saved-child'))).toBeUndefined()
     await expect(server.shutdown()).resolves.toEqual({})

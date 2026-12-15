@@ -14,7 +14,7 @@ import { SdkUserQuestionBridge } from './user-questions.ts'
 import { queryCommand } from './query-input.ts'
 import { queryCommandImages, queryContent } from './query-content.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, AgentOptions, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { admitEncodedImages, type EncodedImageAttachment, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { createUserMessage, type ReasoningEffortId, type ContentBlock, type LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
@@ -22,11 +22,11 @@ import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
 import { WorkingDirectoryError } from '@deepseek-ai/dsh-working-directory'
 import type { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-user-approval'
-import type {} from '@deepseek-ai/dsh-permission-presets'
+import type { PermissionPresetService } from '@deepseek-ai/dsh-permission-presets'
 
 import type {} from '@deepseek-ai/dsh-schedule'
 import type {} from '@deepseek-ai/dsh-mcp-manager'
-import type {} from '@deepseek-ai/dsh-agent-preset-registry'
+import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
 import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
 import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
 import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
@@ -735,18 +735,49 @@ export class HarnessSdkJsonRpcServer {
     // A profile without the preset registry keeps the model-facing rows in the
     // host plane, and this Agent reads them from the global layer.
     const presets = this.ctx.get('agentPresets')
-    const createdPreset = presets === undefined || resume ? undefined : (await presets.resolve()).id
-    const agentOptions = {
+    const handle = await (resume
+      ? this.resumeSession(sessionId, this.agentOptions(), presets, permissions, permissionMode)
+      : this.createOrResumeSession(sessionId))
+    const rec: SessionRecord = { handle, failure: undefined, disposal: undefined }
+    this.sessions.set(sessionId, rec)
+    return rec
+  }
+
+  /** Provider, model, and output limit for every session this server opens. */
+  private agentOptions(): AgentOptions {
+    return {
+      ...this.freshSelection(),
+      ...this.maxTokens === undefined ? {} : { maxTokens: this.maxTokens },
+    }
+  }
+
+  /** Provider, model, and effort for a restored Session; a fresh object callers may update. */
+  private freshSelection(): ModelSelection {
+    return {
       provider: this.provider,
       model: this.model,
       ...this.reasoningEffort === undefined ? {} : { reasoningEffort: this.reasoningEffort },
-      ...this.maxTokens === undefined ? {} : { maxTokens: this.maxTokens },
     }
-    // The header records the canonical spelling of the configured directory; see SessionHeader.cwd.
-    const fs = this.ctx.get('fs')
-    const cwd = fs === undefined ? this.cwd : fs.processPath(await fs.resolve(this.cwd))
-    const meta = createdPreset === undefined ? { cwd } : { cwd, agentPreset: createdPreset }
-    const handle = await (resume ? this.ctx.agents.resume({
+  }
+
+  /**
+   * Restore a persisted Session with the initialized route and its recorded preset.
+   * An explicit resume may also apply the requested permission preset.
+   * @param sessionId - the persisted session to restore.
+   * @param agentOptions - the provider/model route every restored session runs on.
+   * @param presets - the profile's preset registry, when mounted.
+   * @param permissions - the permission-preset service, when mounted.
+   * @param permissionMode - the explicit permission preset, or undefined to preserve the session's.
+   * @returns the restored Agent handle.
+   */
+  private resumeSession(
+    sessionId: string,
+    agentOptions: AgentOptions,
+    presets: AgentPresetRegistry | undefined,
+    permissions: PermissionPresetService | undefined,
+    permissionMode: string | undefined,
+  ): Promise<AgentHandle> {
+    return this.ctx.agents.resume({
       resumeSessionId: brandString<SessionId>(sessionId),
       agentOptions,
       // The initialized route replaces the restored Session's model selection.
@@ -756,24 +787,66 @@ export class HarnessSdkJsonRpcServer {
         if (permissionMode !== undefined && permissions !== undefined) {
           permissions.set(agent.session, permissionMode)
         }
-        const previous = agent.model.current()
-        const selection = { ...agentOptions }
-        if (selection.reasoningEffort === undefined && previous !== undefined
-          && previous.provider === selection.provider && previous.model === selection.model
-          && previous.reasoningEffort !== undefined) {
-          selection.reasoningEffort = previous.reasoningEffort
-        }
-        agent.model.select(selection)
+        this.selectInitializedRoute(agent)
       },
-    }) : this.ctx.agents.create({
-      sessionId: brandString<SessionId>(sessionId),
+    })
+  }
+
+  /**
+   * Replace the restored Session's model selection with the initialized route.
+   * A stored reasoning effort survives when provider and model still match.
+   * @param agent - the restored Agent whose model route is replaced.
+   */
+  private selectInitializedRoute(agent: Agent): void {
+    const selection = this.freshSelection()
+    const previous = agent.model.current()
+    if (selection.reasoningEffort === undefined && previous !== undefined
+      && previous.provider === selection.provider && previous.model === selection.model
+      && previous.reasoningEffort !== undefined) {
+      selection.reasoningEffort = previous.reasoningEffort
+    }
+    agent.model.select(selection)
+  }
+
+  /**
+   * Resume a persisted session when one exists, otherwise create it.
+   * Both paths publish the same provider/model agentOptions because this server
+   * owns no preset composition; only the session source differs. A resumed log
+   * keeps its own turn numbering and derived history, while a missing durable
+   * log starts fresh. Corruption or a backend error surfaces loudly instead of
+   * silently replacing a usable persisted session with an empty one.
+   * @param sessionId - the session the prompt path addresses.
+   * @returns the live or newly created Agent handle.
+   */
+  private async createOrResumeSession(sessionId: string): Promise<AgentHandle> {
+    const session = brandString<SessionId>(sessionId)
+    const presets = this.ctx.get('agentPresets')
+    const agentOptions = this.agentOptions()
+    const persistence = this.ctx.get('sessionPersistence')
+    if (persistence !== undefined && typeof this.ctx.agents.resume === 'function') {
+      if ((await persistence.stat(session))?.header.origin === 'subagent') {
+        throw new Error(`subagent session "${sessionId}" cannot be resumed directly; resume its root session instead`)
+      }
+      try {
+        return await this.resumeSession(sessionId, agentOptions, presets, undefined, undefined)
+      } catch (error) {
+        // Only a genuinely absent durable log falls through to create. Every
+        // other failure (corruption, backend error) rethrows instead of
+        // silently replacing a usable persisted session with an empty one.
+        if (!(error instanceof Error && error.name === 'SessionPersistenceNotFoundError')) throw error
+      }
+    }
+    const createdPreset = presets === undefined ? undefined : (await presets.resolve()).id
+    // The header records the canonical spelling of the configured directory; see SessionHeader.cwd.
+    const fs = this.ctx.get('fs')
+    const cwd = fs === undefined ? this.cwd : fs.processPath(await fs.resolve(this.cwd))
+    const meta = createdPreset === undefined ? { cwd } : { cwd, agentPreset: createdPreset }
+    return this.ctx.agents.create({
+      sessionId: session,
       meta,
       agentOptions,
       setup: async (agentCtx) => { await presets?.mount(agentCtx, createdPreset) },
-    }))
-    const rec: SessionRecord = { handle, failure: undefined, disposal: undefined }
-    this.sessions.set(sessionId, rec)
-    return rec
+    })
   }
 
   private hasAdapterFor(provider: string): boolean {
